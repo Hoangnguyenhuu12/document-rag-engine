@@ -3,8 +3,9 @@ ChromaDB Vector Store Manager for Document RAG Engine.
 Handles dense vector indexing, persistence, and batch persistence.
 """
 
+import math
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional, Set, Tuple
 import chromadb
 from chromadb.config import Settings
 
@@ -52,25 +53,37 @@ class VectorStoreManager:
     def list_indexed_documents(self, embedding_dim: int) -> List[Dict[str, Any]]:
         """Fetch distinct documents and their chunk counts in ChromaDB."""
         coll = self.get_collection(embedding_dim)
-        try:
-            results = coll.get(include=["metadatas"])
-            metas = results.get("metadatas", [])
-            doc_counts: Dict[str, int] = {}
-            for m in metas:
-                fname = m.get("file_name", "unknown")
-                doc_counts[fname] = doc_counts.get(fname, 0) + 1
-            return [{"file_name": k, "chunk_count": v} for k, v in doc_counts.items()]
-        except Exception:
-            return []
+        doc_counts: Dict[str, int] = {}
+        for m in coll.get(include=["metadatas"])["metadatas"]:
+            fname = m.get("file_name", "unknown")
+            doc_counts[fname] = doc_counts.get(fname, 0) + 1
+        return [{"file_name": k, "chunk_count": v} for k, v in doc_counts.items()]
+
+    def get_document_sections(self, file_name: str, embedding_dim: int) -> List[Dict[str, Any]]:
+        """Stored text of one document, one entry per parent block, in reading order."""
+        res = self.get_collection(embedding_dim).get(
+            where={"file_name": file_name}, include=["documents", "metadatas"]
+        )
+        sections: Dict[str, Dict[str, Any]] = {}
+        for cid, text, meta in zip(res["ids"], res["documents"], res["metadatas"]):
+            sections.setdefault(meta.get("parent_id") or cid, {
+                "page": meta.get("page_number", 1),
+                "location": meta.get("location_label", ""),
+                "text": meta.get("parent_text") or text
+            })
+        # Chunks are returned in insertion order, so a stable sort keeps the blocks of a page in order
+        return sorted(sections.values(), key=lambda s: s["page"])
+
+    def delete_other_versions(self, file_name: str, doc_id: str, embedding_dim: int) -> None:
+        """Delete the chunks of earlier versions of a file, keeping the given version."""
+        self.get_collection(embedding_dim).delete(
+            where={"$and": [{"file_name": file_name}, {"doc_id": {"$ne": doc_id}}]}
+        )
 
     def delete_document(self, file_name: str, embedding_dim: int) -> bool:
         """Delete all chunks for a specific document from ChromaDB."""
-        coll = self.get_collection(embedding_dim)
-        try:
-            coll.delete(where={"file_name": file_name})
-            return True
-        except Exception:
-            return False
+        self.get_collection(embedding_dim).delete(where={"file_name": file_name})
+        return True
 
     def clear_all_documents(self, embedding_dim: int) -> bool:
         """Clear the entire knowledge base collection."""
@@ -124,16 +137,52 @@ class VectorStoreManager:
                 metadatas=metadatas
             )
 
+    def get_all_chunk_ids(self, embedding_dim: int) -> Set[str]:
+        """Fetch the ids of every chunk in the knowledge base."""
+        return set(self.get_collection(embedding_dim).get(include=[])["ids"])
+
+    def get_corpus(self, embedding_dim: int) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
+        """Fetch ids, texts and metadata of every chunk, for keyword search."""
+        res = self.get_collection(embedding_dim).get(include=["documents", "metadatas"])
+        return res["ids"], res["documents"], res["metadatas"]
+
+    def get_scored_chunks(
+        self,
+        chunk_ids: List[str],
+        query_embedding: List[float],
+        embedding_dim: int
+    ) -> List[Dict[str, Any]]:
+        """Fetch specific chunks with their cosine similarity to the query."""
+        if not chunk_ids:
+            return []
+        res = self.get_collection(embedding_dim).get(
+            ids=chunk_ids, include=["documents", "metadatas", "embeddings"]
+        )
+        q_norm = math.sqrt(sum(x * x for x in query_embedding))
+        chunks = []
+        for cid, text, meta, emb in zip(res["ids"], res["documents"], res["metadatas"], res["embeddings"]):
+            norm = q_norm * math.sqrt(sum(float(x) * float(x) for x in emb))
+            cosine = sum(a * float(b) for a, b in zip(query_embedding, emb)) / norm if norm else 0.0
+            chunks.append({
+                "chunk_id": cid,
+                "text": text,
+                "metadata": meta,
+                "distance": 1.0 - cosine,
+                "vector_score": max(0.0, cosine)
+            })
+        return chunks
+
     def query_similar(
         self,
         query: str,
         embedding_provider: BaseEmbeddingProvider,
         top_k: int = 12,
-        doc_name_filter: Optional[str] = None
+        doc_name_filter: Optional[str] = None,
+        query_embedding: Optional[List[float]] = None
     ) -> List[Dict[str, Any]]:
         """Retrieve coarse Top-K candidates for a query."""
         coll = self.get_collection(embedding_provider.dimension)
-        q_emb = embedding_provider.embed_query(query)
+        q_emb = query_embedding if query_embedding is not None else embedding_provider.embed_query(query)
 
         where_filter = {"file_name": doc_name_filter} if doc_name_filter else None
         results = coll.query(

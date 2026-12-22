@@ -17,6 +17,11 @@ class BaseLLMProvider(ABC):
     def model_name(self) -> str:
         pass
 
+    @property
+    def context_tokens(self) -> Optional[int]:
+        """Context window the prompt and answer must share; None when it is too large to matter."""
+        return None
+
     @abstractmethod
     def generate(self, prompt: str, system_prompt: Optional[str] = None) -> str:
         pass
@@ -34,12 +39,19 @@ class OllamaLLMProvider(BaseLLMProvider):
         model: str = "deepseek-r1:8b",
         base_url: str = "http://localhost:11434",
         temperature: float = 0.0,
-        timeout: float = 120.0
+        timeout: float = 120.0,
+        num_ctx: int = 8192
     ):
         self._model = model
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self.timeout = timeout
+        # Without num_ctx Ollama uses a small window and silently drops part of a longer prompt
+        self.num_ctx = num_ctx
+
+    @property
+    def context_tokens(self) -> Optional[int]:
+        return self.num_ctx
 
     @property
     def model_name(self) -> str:
@@ -56,7 +68,7 @@ class OllamaLLMProvider(BaseLLMProvider):
             "model": self._model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": self.temperature}
+            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx}
         }
         with httpx.Client(timeout=self.timeout) as client:
             resp = client.post(url, json=payload)
@@ -75,7 +87,7 @@ class OllamaLLMProvider(BaseLLMProvider):
             "model": self._model,
             "messages": messages,
             "stream": True,
-            "options": {"temperature": self.temperature}
+            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx}
         }
         with httpx.Client(timeout=self.timeout) as client:
             with client.stream("POST", url, json=payload) as response:
@@ -280,7 +292,8 @@ class LLMFactory:
             return OllamaLLMProvider(
                 model=kwargs.get("model", "deepseek-r1:8b"),
                 base_url=kwargs.get("base_url", "http://localhost:11434"),
-                temperature=kwargs.get("temperature", 0.0)
+                temperature=kwargs.get("temperature", 0.0),
+                num_ctx=kwargs.get("num_ctx", 8192)
             )
         elif provider_name == "openai":
             return OpenAILLMProvider(

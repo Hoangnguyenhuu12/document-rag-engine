@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import List, Union, Dict, Any, Optional
+from typing import List, Union, Dict, Any, Optional, Tuple
 
 import pymupdf as fitz
 from ..schemas.rag_contracts import IngestedPage, IngestedDocument
@@ -169,21 +169,53 @@ class RAGDocumentLoader:
             pages=sections
         )
 
+    @staticmethod
+    def read_excel_sheets(file_path: Union[str, Path]) -> List[Tuple[str, List[Tuple[Any, ...]]]]:
+        """Read every sheet of an .xlsx or legacy .xls file as (name, rows)."""
+        path = Path(file_path)
+        if path.suffix.lower() != ".xls":
+            import openpyxl
+            wb = openpyxl.load_workbook(path, data_only=True)
+            try:
+                return [(ws.title, list(ws.iter_rows(values_only=True))) for ws in wb.worksheets]
+            finally:
+                wb.close()
+
+        import xlrd
+        book = xlrd.open_workbook(str(path))
+
+        def value(cell):
+            if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                return None
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                try:
+                    return xlrd.xldate_as_datetime(cell.value, book.datemode)
+                except (ValueError, OverflowError):
+                    return cell.value
+            if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                return bool(cell.value)
+            if cell.ctype == xlrd.XL_CELL_ERROR:
+                return xlrd.error_text_from_code.get(cell.value, "#ERR")
+            if cell.ctype == xlrd.XL_CELL_NUMBER and cell.value.is_integer():
+                return int(cell.value)  # .xls stores every number as a float
+            return cell.value
+
+        return [
+            (s.name, [tuple(value(c) for c in s.row(r)) for r in range(s.nrows)])
+            for s in book.sheets()
+        ]
+
     def load_excel(self, file_path: Union[str, Path], rows_per_chunk: int = 15) -> IngestedDocument:
         """Extract Excel spreadsheet sheets as structured Markdown tables."""
-        import openpyxl
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"File not found: {path}")
 
         doc_id = self._generate_doc_id(path)
-        wb = openpyxl.load_workbook(path, data_only=True)
         sections: List[IngestedPage] = []
         sec_idx = 1
 
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            all_rows = list(ws.iter_rows(values_only=True))
+        for sheet_name, all_rows in self.read_excel_sheets(path):
             if not all_rows:
                 continue
 
@@ -215,7 +247,6 @@ class RAGDocumentLoader:
                 )
                 sec_idx += 1
 
-        wb.close()
         return IngestedDocument(
             doc_id=doc_id,
             file_name=path.name,

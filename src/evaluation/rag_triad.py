@@ -15,6 +15,12 @@ class RAGTriadEvaluator:
     def _tokenize(text: str) -> List[str]:
         return [w.lower() for w in re.findall(r'\b\w+\b', text, re.UNICODE) if len(w) > 1]
 
+    @staticmethod
+    def _numbers(text: str) -> set:
+        """Figures in a text; list markers such as "1." at the start of a line do not count."""
+        text = re.sub(r"(?m)^\s*\d+[.)]\s+", "", text)
+        return {n.lstrip("0") or "0" for n in re.findall(r"\d+", text)}
+
     def evaluate_context_relevance(self, query: str, citations: List[Citation]) -> float:
         """Measure how relevant retrieved citations are to the query."""
         if not citations:
@@ -53,6 +59,7 @@ class RAGTriadEvaluator:
         # Combined text from citations
         citations_text = " ".join([c.text_snippet for c in citations])
         citation_tokens = set(self._tokenize(citations_text))
+        citation_numbers = self._numbers(citations_text)
         if not citation_tokens:
             return 0.0
 
@@ -63,6 +70,9 @@ class RAGTriadEvaluator:
 
         supported_sentences = 0
         for sent in sentences:
+            # A figure that is nowhere in the citations is unsupported, however similar the wording
+            if self._numbers(sent) - citation_numbers:
+                continue
             s_tokens = set(self._tokenize(sent))
             if not s_tokens:
                 supported_sentences += 1

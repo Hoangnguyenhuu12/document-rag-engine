@@ -62,15 +62,12 @@ class OllamaEmbeddingProvider(BaseEmbeddingProvider):
             return resp.json()["embedding"]
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        embeddings: List[List[float]] = []
-        url = f"{self.base_url}/api/embeddings"
-        with httpx.Client(timeout=60.0) as client:
-            for text in texts:
-                payload = {"model": self._model, "prompt": text}
-                resp = client.post(url, json=payload)
-                resp.raise_for_status()
-                embeddings.append(resp.json()["embedding"])
-        return embeddings
+        if not texts:
+            return []
+        with httpx.Client(timeout=120.0) as client:
+            resp = client.post(f"{self.base_url}/api/embed", json={"model": self._model, "input": texts})
+            resp.raise_for_status()
+            return resp.json()["embeddings"]
 
 
 class GeminiEmbeddingProvider(BaseEmbeddingProvider):

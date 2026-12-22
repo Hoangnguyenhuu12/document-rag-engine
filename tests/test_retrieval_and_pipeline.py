@@ -45,7 +45,7 @@ def test_full_pipeline_indexing_and_query(rag_pipeline):
     assert resp.citations[0].doc_name == "chinh_sach.pdf"
     assert resp.citations[0].page_number == 1
     assert "Chính Sách Nhân Sự" in resp.citations[0].text_snippet
-    assert "ZERO HALLUCINATION" in rag_pipeline.llm_provider.last_system_prompt
+    assert "GROUNDED IN CONTEXT" in rag_pipeline.llm_provider.last_system_prompt
 
 
 def test_query_thinking_mode_and_history(rag_pipeline):

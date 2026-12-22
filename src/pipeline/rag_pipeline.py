@@ -3,9 +3,11 @@ Central RAG Pipeline Orchestrator for Document RAG Engine.
 Coordinates document ingestion, chunking, embedding, hybrid retrieval, and generation.
 """
 
+import hashlib
+import re
 import time
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Generator, Union
+from typing import List, Dict, Any, Optional, Generator, Tuple, Union
 
 import yaml
 
@@ -59,6 +61,29 @@ NGUYÊN TẮC SUY LUẬN & TRẢ LỜI:
 6. GỢI Ý KHAI THÁC TIẾP: Ở cuối câu trả lời, luôn đưa ra 2-3 câu hỏi gợi ý để người dùng hỏi sâu hơn.
 """
 
+# Room kept for the answer, and a cautious size for Vietnamese text (measured: about 2.9 chars per token)
+ANSWER_TOKENS = 1024
+CHARS_PER_TOKEN = 2.5
+
+# Vector sizes of common Ollama embedding models
+OLLAMA_EMBEDDING_DIMENSIONS = {
+    "nomic-embed-text": 768,
+    "bge-m3": 1024,
+    "mxbai-embed-large": 1024,
+    "all-minilm": 384,
+}
+
+
+def _resolve_provider(
+    cfg: Dict[str, Any], provider: Optional[str], overrides: Dict[str, Any]
+) -> Tuple[str, Dict[str, Any]]:
+    """Merge explicit overrides onto the YAML settings of the chosen provider."""
+    name = (provider or cfg["default_provider"]).lower()
+    params = dict(cfg.get("providers", {}).get(name, {}))
+    params.update({k: v for k, v in overrides.items() if v is not None})
+    return name, params
+
+
 class DocumentRAGPipeline:
     """Independent end-to-end RAG pipeline."""
 
@@ -88,8 +113,17 @@ class DocumentRAGPipeline:
         retrieval_config_path: Union[str, Path] = "configs/retrieval.yaml",
         llm_config_path: Union[str, Path] = "configs/llm.yaml",
         vector_store_dir: Optional[Union[str, Path]] = None,
+        embedding_provider: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        embedding_dimension: Optional[int] = None,
+        llm_provider: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        ollama_base_url: Optional[str] = None,
+        ollama_num_ctx: Optional[int] = None,
+        llm_temperature: Optional[float] = None,
+        collection_name: Optional[str] = None,
     ) -> "DocumentRAGPipeline":
-        """Instantiate pipeline from YAML configs."""
+        """Instantiate pipeline from YAML configs; any other argument given overrides the YAML."""
         with open(embedding_config_path, "r", encoding="utf-8") as f:
             emb_cfg = yaml.safe_load(f)
         with open(retrieval_config_path, "r", encoding="utf-8") as f:
@@ -97,19 +131,44 @@ class DocumentRAGPipeline:
         with open(llm_config_path, "r", encoding="utf-8") as f:
             llm_cfg = yaml.safe_load(f)
 
-        def_emb = emb_cfg.get("default_provider", "ollama")
-        emb_params = emb_cfg.get("providers", {}).get(def_emb, {})
-        emb_provider = EmbeddingFactory.create(def_emb, **emb_params)
+        default_emb, default_emb_params = _resolve_provider(emb_cfg, None, {})
+        emb_name, emb_params = _resolve_provider(
+            emb_cfg, embedding_provider, {"model": embedding_model, "dimension": embedding_dimension}
+        )
+        if emb_name == "ollama":
+            if ollama_base_url:
+                emb_params["base_url"] = ollama_base_url
+            yaml_model = emb_cfg.get("providers", {}).get("ollama", {}).get("model")
+            if embedding_dimension is None and emb_params["model"] != yaml_model:
+                base_model = emb_params["model"].split(":")[0]
+                if base_model not in OLLAMA_EMBEDDING_DIMENSIONS:
+                    raise ValueError(
+                        f"Unknown vector size of embedding model '{emb_params['model']}': "
+                        "set EMBEDDING_DIMENSION"
+                    )
+                emb_params["dimension"] = OLLAMA_EMBEDDING_DIMENSIONS[base_model]
+        emb_provider = EmbeddingFactory.create(emb_name, **emb_params)
 
-        def_llm = llm_cfg.get("default_provider", "gemini")
-        llm_params = llm_cfg.get("providers", {}).get(def_llm, {})
-        llm_provider = LLMFactory.create(def_llm, **llm_params)
+        llm_name, llm_params = _resolve_provider(
+            llm_cfg, llm_provider, {"model": llm_model, "temperature": llm_temperature}
+        )
+        if llm_name == "ollama":
+            if ollama_base_url:
+                llm_params["base_url"] = ollama_base_url
+            if ollama_num_ctx:
+                llm_params["num_ctx"] = ollama_num_ctx
+        llm = LLMFactory.create(llm_name, **llm_params)
 
         v_store_cfg = ret_cfg.get("vector_store", {})
+        collection_name = collection_name or v_store_cfg.get("collection_name", "rag_knowledge_base")
+        if (emb_name, emb_params["model"]) != (default_emb, default_emb_params["model"]):
+            # Vectors of different models are not comparable, so each model gets its own collection
+            slug = re.sub(r"[^a-zA-Z0-9]+", "-", f"{emb_name}-{emb_params['model']}").strip("-")
+            collection_name = f"{collection_name}_{slug}"
         persist_dir = str(vector_store_dir) if vector_store_dir else v_store_cfg.get("persist_directory", "data/chroma_db")
         v_store = VectorStoreManager(
             persist_directory=persist_dir,
-            collection_name=v_store_cfg.get("collection_name", "rag_knowledge_base")
+            collection_name=collection_name
         )
 
         r_cfg = ret_cfg.get("retrieval", {})
@@ -135,20 +194,30 @@ class DocumentRAGPipeline:
 
         return cls(
             embedding_provider=emb_provider,
-            llm_provider=llm_provider,
+            llm_provider=llm,
             vector_store=v_store,
             retriever=retriever,
             chunker=chunker
         )
 
     def index_document(self, doc: IngestedDocument, batch_size: int = 50) -> int:
-        """Process document into chunks and persist into vector store."""
+        """
+        Process document into chunks and persist into vector store.
+        A file with the same name replaces the version indexed before.
+        """
+        # Chunk ids derive from doc_id: tie it to the content, so an edited file gets new chunks
+        content = "\n".join([doc.file_name] + [page.text for page in doc.pages])
+        doc.doc_id = hashlib.md5(content.encode("utf-8")).hexdigest()[:12]
         chunks = self.chunker.chunk_document(doc)
         if chunks:
             self.vector_store.add_chunks(
                 chunks=chunks,
                 embedding_provider=self.embedding_provider,
                 batch_size=batch_size
+            )
+            # Only after the new version is stored, so a failure never loses the document
+            self.vector_store.delete_other_versions(
+                doc.file_name, doc.doc_id, self.embedding_provider.dimension
             )
         return len(chunks)
 
@@ -254,6 +323,31 @@ class DocumentRAGPipeline:
             f"CÂU TRẢ LỜI:"
         )
 
+    def _fit_context(
+        self,
+        query: str,
+        citations: List[Citation],
+        history: Optional[List[Dict[str, str]]],
+        system_prompt: str
+    ) -> Tuple[List[Citation], List[Dict[str, str]]]:
+        """
+        Keep the prompt inside the model's context window: drop the oldest chat turns first,
+        then the lowest-ranked passages. The best passage is always kept.
+        """
+        citations, history = list(citations), list(history or [])
+        window = self.llm_provider.context_tokens
+        if not window:
+            return citations, history
+        budget = (window - min(ANSWER_TOKENS, window // 4)) * CHARS_PER_TOKEN - len(system_prompt)
+        while len(self._build_prompt(query, citations, history)) > budget:
+            if history:
+                history.pop(0)
+            elif len(citations) > 1:
+                citations.pop()
+            else:
+                break
+        return citations, history
+
     def query(self, request: RAGQueryRequest) -> RAGQueryResponse:
         """Execute complete RAG retrieval and generation."""
         start_time = time.time()
@@ -265,17 +359,20 @@ class DocumentRAGPipeline:
             filter_doc_name=request.filter_doc_name
         )
 
-        # 2. Format prompt
-        prompt = self._build_prompt(
-            query=request.query,
-            citations=citations,
-            conversation_history=request.conversation_history
-        )
-
-        # 3. Select system prompt according to mode
+        # 2. Select system prompt according to mode
         system_prompt = (
             THINKING_RAG_SYSTEM_PROMPT if request.mode == "thinking"
             else STRICT_RAG_SYSTEM_PROMPT
+        )
+
+        # 3. Format prompt
+        citations, history = self._fit_context(
+            request.query, citations, request.conversation_history, system_prompt
+        )
+        prompt = self._build_prompt(
+            query=request.query,
+            citations=citations,
+            conversation_history=history
         )
 
         # 4. Call LLM Provider
@@ -329,18 +426,21 @@ class DocumentRAGPipeline:
             filter_doc_name=request.filter_doc_name
         )
 
+        system_prompt = (
+            THINKING_RAG_SYSTEM_PROMPT if request.mode == "thinking"
+            else STRICT_RAG_SYSTEM_PROMPT
+        )
+        citations, history = self._fit_context(
+            request.query, citations, request.conversation_history, system_prompt
+        )
+
         # Yield citations first so UI can render source cards
         yield citations
 
         prompt = self._build_prompt(
             query=request.query,
             citations=citations,
-            conversation_history=request.conversation_history
-        )
-
-        system_prompt = (
-            THINKING_RAG_SYSTEM_PROMPT if request.mode == "thinking"
-            else STRICT_RAG_SYSTEM_PROMPT
+            conversation_history=history
         )
 
         for token in self.llm_provider.stream(prompt=prompt, system_prompt=system_prompt):
