@@ -22,6 +22,7 @@ from ..schemas.rag_contracts import (
 from ..ingestion.document_loader import RAGDocumentLoader
 from ..chunking.chunker import StructureAwareChunker
 from ..embeddings.embedding_provider import BaseEmbeddingProvider, EmbeddingFactory
+from ..retrieval.memory_store import MemoryVectorStore
 from ..retrieval.vector_store import VectorStoreManager
 from ..generation.untrusted import without_orders
 from ..retrieval.retriever import HybridRetriever, PartnerDocument
@@ -130,8 +131,10 @@ class DocumentRAGPipeline:
         ollama_num_ctx: Optional[int] = None,
         llm_temperature: Optional[float] = None,
         collection_name: Optional[str] = None,
+        in_memory: bool = False,
     ) -> "DocumentRAGPipeline":
-        """Instantiate pipeline from YAML configs; any other argument given overrides the YAML."""
+        """Instantiate pipeline from YAML configs; any other argument given overrides the YAML.
+        in_memory: write no index to disk; see MemoryVectorStore."""
         with open(embedding_config_path, "r", encoding="utf-8") as f:
             emb_cfg = yaml.safe_load(f)
         with open(retrieval_config_path, "r", encoding="utf-8") as f:
@@ -174,7 +177,7 @@ class DocumentRAGPipeline:
             slug = re.sub(r"[^a-zA-Z0-9]+", "-", f"{emb_name}-{emb_params['model']}").strip("-")
             collection_name = f"{collection_name}_{slug}"
         persist_dir = str(vector_store_dir) if vector_store_dir else v_store_cfg.get("persist_directory", "data/chroma_db")
-        v_store = VectorStoreManager(
+        v_store = MemoryVectorStore(collection_name) if in_memory else VectorStoreManager(
             persist_directory=persist_dir,
             collection_name=collection_name
         )

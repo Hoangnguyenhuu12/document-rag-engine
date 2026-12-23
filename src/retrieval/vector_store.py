@@ -13,6 +13,33 @@ from ..schemas.rag_contracts import DocumentChunk
 from ..embeddings.embedding_provider import BaseEmbeddingProvider
 
 
+def chunk_metadata(c: DocumentChunk) -> Dict[str, Any]:
+    """What is stored with a chunk besides its text and vector."""
+    return {
+        "doc_id": c.doc_id,
+        "file_name": c.file_name,
+        "page_number": c.page_number,
+        "location_label": c.location_label or f"Trang {c.page_number}",
+        "struct_path": c.struct_path or "",
+        "parent_id": c.parent_id or "",
+        "parent_text": (c.parent_text or c.text)[:4000],  # Limit size for metadata safety
+        "chunk_type": c.chunk_type
+    }
+
+
+def sections_of(ids: List[str], texts: List[str], metas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One entry per parent block, in reading order."""
+    sections: Dict[str, Dict[str, Any]] = {}
+    for cid, text, meta in zip(ids, texts, metas):
+        sections.setdefault(meta.get("parent_id") or cid, {
+            "page": meta.get("page_number", 1),
+            "location": meta.get("location_label", ""),
+            "text": meta.get("parent_text") or text
+        })
+    # Chunks are kept in insertion order, so a stable sort keeps the blocks of a page in order
+    return sorted(sections.values(), key=lambda s: s["page"])
+
+
 class VectorStoreManager:
     """Manages vector embeddings and metadata in ChromaDB."""
 
@@ -64,15 +91,7 @@ class VectorStoreManager:
         res = self.get_collection(embedding_dim).get(
             where={"file_name": file_name}, include=["documents", "metadatas"]
         )
-        sections: Dict[str, Dict[str, Any]] = {}
-        for cid, text, meta in zip(res["ids"], res["documents"], res["metadatas"]):
-            sections.setdefault(meta.get("parent_id") or cid, {
-                "page": meta.get("page_number", 1),
-                "location": meta.get("location_label", ""),
-                "text": meta.get("parent_text") or text
-            })
-        # Chunks are returned in insertion order, so a stable sort keeps the blocks of a page in order
-        return sorted(sections.values(), key=lambda s: s["page"])
+        return sections_of(res["ids"], res["documents"], res["metadatas"])
 
     def delete_other_versions(self, file_name: str, doc_id: str, embedding_dim: int) -> None:
         """Delete the chunks of earlier versions of a file, keeping the given version."""
@@ -118,19 +137,7 @@ class VectorStoreManager:
             texts = [c.text for c in batch]
             ids = [c.chunk_id for c in batch]
             embeddings = embedding_provider.embed_documents(texts)
-            metadatas = [
-                {
-                    "doc_id": c.doc_id,
-                    "file_name": c.file_name,
-                    "page_number": c.page_number,
-                    "location_label": c.location_label or f"Trang {c.page_number}",
-                    "struct_path": c.struct_path or "",
-                    "parent_id": c.parent_id or "",
-                    "parent_text": (c.parent_text or c.text)[:4000],  # Limit size for metadata safety
-                    "chunk_type": c.chunk_type
-                }
-                for c in batch
-            ]
+            metadatas = [chunk_metadata(c) for c in batch]
             coll.add(
                 ids=ids,
                 documents=texts,
