@@ -47,7 +47,7 @@ class Citation(BaseModel):
     location_label: str
     struct_path: Optional[str] = None
     text_snippet: str
-    partner: bool = Field(default=False, description="Found in a partner store, not in the pipeline's own")
+    partner: Optional[str] = Field(default=None, description="Key of the partner document it comes from, if any")
     score: float = 0.0
     distance: float = 0.0
 

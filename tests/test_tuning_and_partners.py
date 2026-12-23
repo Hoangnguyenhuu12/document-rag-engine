@@ -9,8 +9,9 @@ import pytest
 from src.chunking.chunker import StructureAwareChunker
 from src.embeddings.embedding_provider import BaseEmbeddingProvider
 from src.generation.llm_provider import OllamaLLMProvider
-from src.pipeline.rag_pipeline import DocumentRAGPipeline
-from src.retrieval.retriever import HybridRetriever
+from src.ingestion.document_loader import RAGDocumentLoader
+from src.pipeline.rag_pipeline import DocumentRAGPipeline, DocumentTooLong
+from src.retrieval.retriever import HybridRetriever, PartnerDocument
 from src.retrieval.vector_store import VectorStoreManager
 from src.schemas.rag_contracts import IngestedDocument, IngestedPage, RAGQueryRequest
 
@@ -44,32 +45,60 @@ def stores(tmp_path):
     own, shared = make("own"), make("shared")
     own.index_document(doc("house.pdf", "The rent is due on the first day."))
     shared.index_document(doc("work.pdf", "Annual leave is twelve days."))
-    own.retriever.partners = [shared.retriever]
+    shared.index_document(doc("secret.pdf", "The secret annual leave tax cat."))
     return own, shared
 
 
-def test_partner_store_is_searched_and_marked(stores):
+def test_only_the_partner_document_is_searched(stores):
     own, shared = stores
-    best = own.retriever.retrieve("How much annual leave?")[0]
-    assert (best.doc_name, best.partner) == ("work.pdf", True)
-    best = own.retriever.retrieve("When is the rent due?")[0]
-    assert (best.doc_name, best.partner) == ("house.pdf", False)
-    assert {c.doc_name for c in shared.retriever.retrieve("rent leave")} == {"work.pdf"}
+    partners = [PartnerDocument("k1", "work.pdf", shared.retriever)]
+    found = own.retriever.retrieve("How much annual leave, secret cat tax?", top_k=10, coarse_k=50, partners=partners)
+    assert {(c.doc_name, c.partner) for c in found} == {("work.pdf", "k1"), ("house.pdf", None)}
+    assert own.retriever.retrieve("annual leave", partners=partners)[0].doc_name == "work.pdf"
+    assert {c.doc_name for c in own.retriever.retrieve("annual leave")} == {"house.pdf"}
 
 
 def test_a_chosen_document_never_comes_from_a_partner(stores):
-    own, _ = stores
-    assert own.retriever.retrieve("annual leave", filter_doc_name="work.pdf") == []
-
-
-def test_copied_document_keeps_its_vectors_and_counts_once(stores):
     own, shared = stores
-    dim = own.embedding_provider.dimension
-    assert own.vector_store.copy_document("house.pdf", dim, shared.vector_store) == 1
-    assert [c.doc_name for c in own.retriever.retrieve("rent due")].count("house.pdf") == 1
-    own.delete_document("house.pdf")
-    best = own.retriever.retrieve("rent due")[0]
-    assert (best.doc_name, best.partner) == ("house.pdf", True)
+    partners = [PartnerDocument("k1", "work.pdf", shared.retriever)]
+    assert own.retriever.retrieve("annual leave", filter_doc_name="work.pdf", partners=partners) == []
+
+
+def test_the_same_file_in_two_stores_counts_once(stores):
+    own, shared = stores
+    shared.index_document(doc("house.pdf", "The rent is due on the first day."))
+    partners = [PartnerDocument("k2", "house.pdf", shared.retriever)]
+    found = own.retriever.retrieve("rent due", partners=partners)
+    assert [(c.doc_name, c.partner) for c in found] == [("house.pdf", None)]
+
+
+def test_progress_reaches_the_end(stores):
+    own, _ = stores
+    seen = []
+    own.on_progress = seen.append
+    own.index_document(doc("long.pdf", *[f"Page {i} about rent." for i in range(120)]))
+    assert len(seen) == 3 and seen == sorted(seen) and seen[-1] == 1.0
+
+
+def test_too_long_a_document_keeps_the_version_before(stores):
+    own, _ = stores
+    own.max_chunks = 2
+    with pytest.raises(DocumentTooLong):
+        own.index_document(doc("house.pdf", *[f"Page {i} about rent." for i in range(9)]))
+    assert own.list_documents() == [{"file_name": "house.pdf", "chunk_count": 1}]
+
+
+def test_a_lonely_cell_far_away_does_not_fill_the_memory(tmp_path):
+    import openpyxl
+    book = openpyxl.Workbook()
+    book.active["A1"], book.active["B2"] = "Name", 5
+    book.active["C900000"].number_format = "0.00"  # formatted but empty, as Excel often leaves behind
+    book.save(tmp_path / "a.xlsx")
+    assert RAGDocumentLoader.read_excel_sheets(tmp_path / "a.xlsx") == [("Sheet", [("Name", None), (None, 5)])]
+    book.active["XFD1048576"] = "x"
+    book.save(tmp_path / "b.xlsx")
+    with pytest.raises(ValueError):
+        RAGDocumentLoader.read_excel_sheets(tmp_path / "b.xlsx")
 
 
 def test_share_of_meaning_changes_the_order(tmp_path):

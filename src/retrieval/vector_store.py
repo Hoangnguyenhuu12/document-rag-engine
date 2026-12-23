@@ -5,7 +5,7 @@ Handles dense vector indexing, persistence, and batch persistence.
 
 import math
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Set, Tuple
+from typing import Callable, List, Dict, Any, Optional, Set, Tuple, Union
 import chromadb
 from chromadb.config import Settings
 
@@ -85,20 +85,6 @@ class VectorStoreManager:
         self.get_collection(embedding_dim).delete(where={"file_name": file_name})
         return True
 
-    def copy_document(self, file_name: str, embedding_dim: int, target: "VectorStoreManager", batch_size: int = 500) -> int:
-        """Copy a document into another store with its vectors, so nothing has to be embedded again."""
-        found = self.get_collection(embedding_dim).get(
-            where={"file_name": file_name}, include=["documents", "metadatas", "embeddings"]
-        )
-        collection = target.get_collection(embedding_dim)
-        for i in range(0, len(found["ids"]), batch_size):
-            part = slice(i, i + batch_size)
-            collection.upsert(
-                ids=found["ids"][part], documents=found["documents"][part],
-                metadatas=found["metadatas"][part], embeddings=found["embeddings"][part]
-            )
-        return len(found["ids"])
-
     def clear_all_documents(self, embedding_dim: int) -> bool:
         """Clear the entire knowledge base collection."""
         coll_name = f"{self.collection_name}_{embedding_dim}"
@@ -113,9 +99,10 @@ class VectorStoreManager:
         self,
         chunks: List[DocumentChunk],
         embedding_provider: BaseEmbeddingProvider,
-        batch_size: int = 50
+        batch_size: int = 50,
+        on_progress: Optional[Callable[[float], None]] = None
     ):
-        """Embed and persist chunks in batches."""
+        """Embed and persist chunks in batches. on_progress gets the part that is done, from 0 to 1."""
         if not chunks:
             return
 
@@ -150,6 +137,8 @@ class VectorStoreManager:
                 embeddings=embeddings,
                 metadatas=metadatas
             )
+            if on_progress:
+                on_progress(min((i + batch_size) / len(pending), 1.0))
 
     def get_all_chunk_ids(self, embedding_dim: int) -> Set[str]:
         """Fetch the ids of every chunk in the knowledge base."""
@@ -191,14 +180,17 @@ class VectorStoreManager:
         query: str,
         embedding_provider: BaseEmbeddingProvider,
         top_k: int = 12,
-        doc_name_filter: Optional[str] = None,
+        doc_name_filter: Union[str, List[str], None] = None,
         query_embedding: Optional[List[float]] = None
     ) -> List[Dict[str, Any]]:
         """Retrieve coarse Top-K candidates for a query."""
         coll = self.get_collection(embedding_provider.dimension)
         q_emb = query_embedding if query_embedding is not None else embedding_provider.embed_query(query)
 
-        where_filter = {"file_name": doc_name_filter} if doc_name_filter else None
+        where_filter = None
+        if doc_name_filter:
+            names = [doc_name_filter] if isinstance(doc_name_filter, str) else list(doc_name_filter)
+            where_filter = {"file_name": {"$in": names}}
         results = coll.query(
             query_embeddings=[q_emb],
             n_results=top_k,

@@ -45,3 +45,12 @@ def test_wrong_figure_is_not_grounded():
     e = RAGTriadEvaluator()
     assert e.evaluate_groundedness("Nhân viên được nghỉ 12 ngày phép năm.", c) == 1.0
     assert e.evaluate_groundedness("Nhân viên được nghỉ 20 ngày phép năm.", c) == 0.0
+
+
+def test_a_summary_outlives_the_turns_after_it():
+    p = make()
+    summary = {"role": "summary", "content": "- Đang hỏi về nghỉ phép."}
+    history = [summary] + [{"role": "user", "content": f"{i}" * 3000} for i in range(6)]
+    _, kept = p._fit_context("hỏi?", [cite("a"), cite("b")], history, SYSTEM)
+    assert kept[0] == summary and kept[-1] == history[-1] and len(kept) < len(history)
+    assert "Tóm tắt phần trước đó:\n- Đang hỏi về nghỉ phép." in p._build_prompt("hỏi?", [cite("a")], kept)

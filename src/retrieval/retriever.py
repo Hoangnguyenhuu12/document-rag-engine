@@ -6,7 +6,8 @@ knowledge base, their results are fused, then expanded to parent context.
 import math
 import re
 import unicodedata
-from typing import List, Dict, Any, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import List, Dict, Any, Optional, Sequence, Set, Tuple
 
 from ..schemas.rag_contracts import Citation
 from ..embeddings.embedding_provider import BaseEmbeddingProvider
@@ -111,6 +112,14 @@ class OkapiBM25Scorer:
 RRF_K = 60
 
 
+@dataclass(frozen=True)
+class PartnerDocument:
+    """One document of another store that is searched along with one's own; nothing else of that store is."""
+    key: str
+    file_name: str
+    retriever: "HybridRetriever"
+
+
 class HybridRetriever:
     """Combines vector semantic search with Okapi BM25 and RRF fusion."""
 
@@ -136,10 +145,8 @@ class HybridRetriever:
         self.bm25_scorer = OkapiBM25Scorer(k1=bm25_k1, b=bm25_b)
         # (chunk ids, file name per chunk, BM25 index) of the last seen knowledge base
         self._lexical_cache: Optional[Tuple[List[str], List[str], BM25Index]] = None
-        # Retrievers of other stores that are searched together with this one, e.g. a shared library
-        self.partners: List["HybridRetriever"] = []
 
-    def _lexical_search(self, query: str, dim: int, filter_doc_name: Optional[str]) -> Dict[str, float]:
+    def _lexical_search(self, query: str, dim: int, file_names: Optional[Set[str]]) -> Dict[str, float]:
         """BM25 scores of all matching chunks in the knowledge base, best first."""
         # Compare ids on every query: another session may have added or deleted documents
         cache = self._lexical_cache
@@ -149,10 +156,10 @@ class HybridRetriever:
             cache = (ids, [m.get("file_name", "") for m in metas], index)
             self._lexical_cache = cache
 
-        ids, file_names, index = cache
+        ids, names, index = cache
         hits = [
             (ids[i], score) for i, score in index.score(query).items()
-            if not filter_doc_name or file_names[i] == filter_doc_name
+            if not file_names or names[i] in file_names
         ]
         hits.sort(key=lambda hit: hit[1], reverse=True)
         return dict(hits)
@@ -172,11 +179,12 @@ class HybridRetriever:
         top_k: Optional[int] = None,
         filter_doc_name: Optional[str] = None,
         coarse_k: Optional[int] = None,
-        semantic_share: Optional[float] = None
+        semantic_share: Optional[float] = None,
+        partners: Sequence[PartnerDocument] = ()
     ) -> List[Citation]:
         """
         Search by meaning and by keyword, fuse both, and return expanded parent Citations.
-        Partner stores are searched too, unless one document is chosen: a name belongs to one store.
+        Partner documents are searched too, unless one document is chosen: a name belongs to one store.
         """
         k = top_k or self.top_k
         coarse_limit = max(k * 3, coarse_k or self.coarse_k)
@@ -190,20 +198,27 @@ class HybridRetriever:
         query_embedding = self.embedding_provider.embed_query(query)
         vector_hits: List[Dict[str, Any]] = []
         lexical_scores: Dict[str, float] = {}
-        stores = [self] if filter_doc_name else [self, *self.partners]
+        # Each store with the names to look at; None means all of them
+        stores: List[Tuple[HybridRetriever, Optional[Set[str]]]] = [(self, {filter_doc_name} if filter_doc_name else None)]
+        keys: Dict[Tuple[HybridRetriever, str], str] = {}
+        if not filter_doc_name:
+            for p in partners:
+                keys[(p.retriever, p.file_name)] = p.key
+            for store in dict.fromkeys(p.retriever for p in partners):
+                stores.append((store, {name for (r, name) in keys if r is store}))
         owners: Dict[str, HybridRetriever] = {}
-        for store in stores:
+        for store, names in stores:
             for cand in store.vector_store.query_similar(
                 query=query,
                 embedding_provider=self.embedding_provider,
                 top_k=coarse_limit,
-                doc_name_filter=filter_doc_name,
+                doc_name_filter=sorted(names) if names else None,
                 query_embedding=query_embedding
             ):
                 # The same file in two stores has the same chunk ids: it counts once
                 if owners.setdefault(cand["chunk_id"], store) is store:
                     vector_hits.append(cand)
-            for cid, score in store._lexical_search(query, dim, filter_doc_name).items():
+            for cid, score in store._lexical_search(query, dim, names).items():
                 if owners.setdefault(cid, store) is store:
                     lexical_scores[cid] = score
         if len(stores) > 1:
@@ -214,7 +229,7 @@ class HybridRetriever:
         # Keyword hits missed by vector search still need their real vector score
         candidates = {cand["chunk_id"]: cand for cand in vector_hits}
         missing = [cid for cid in lexical_ids if cid not in candidates]
-        for store in stores:
+        for store, _ in stores:
             own = [cid for cid in missing if owners[cid] is store]
             for cand in store.vector_store.get_scored_chunks(own, query_embedding, dim):
                 candidates[cand["chunk_id"]] = cand
@@ -270,7 +285,7 @@ class HybridRetriever:
                     location_label=meta.get("location_label", "Trang 1"),
                     struct_path=meta.get("struct_path"),
                     text_snippet=parent_text,
-                    partner=owners[cand["chunk_id"]] is not self,
+                    partner=keys.get((owners[cand["chunk_id"]], meta.get("file_name"))),
                     score=round(cand["combined_score"], 4),
                     distance=round(cand["distance"], 4)
                 )

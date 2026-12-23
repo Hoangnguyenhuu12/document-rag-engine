@@ -14,6 +14,24 @@ import pymupdf as fitz
 from ..schemas.rag_contracts import IngestedPage, IngestedDocument
 
 
+# A cell far away in an otherwise empty sheet would turn into billions of empty ones
+MAX_SHEET_CELLS = 5_000_000
+
+
+def used_rows(cells: Dict[Tuple[int, int], Any]) -> List[Tuple[Any, ...]]:
+    """Rows from the first up to the last cell with a value; cells are by (row, column), counted from 1."""
+    filled = {place: value for place, value in cells.items() if value is not None}
+    if not filled:
+        return []
+    height, width = max(r for r, _ in filled), max(c for _, c in filled)
+    if height * width > MAX_SHEET_CELLS:
+        raise ValueError(f"Sheet too large: {height} x {width} cells")
+    rows = [[None] * width for _ in range(height)]
+    for (r, c), value in filled.items():
+        rows[r - 1][c - 1] = value
+    return [tuple(row) for row in rows]
+
+
 class RAGDocumentLoader:
     """Document Loader for RAG ingestion."""
 
@@ -177,7 +195,7 @@ class RAGDocumentLoader:
             import openpyxl
             wb = openpyxl.load_workbook(path, data_only=True)
             try:
-                return [(ws.title, list(ws.iter_rows(values_only=True))) for ws in wb.worksheets]
+                return [(ws.title, used_rows({at: cell.value for at, cell in ws._cells.items()})) for ws in wb.worksheets]
             finally:
                 wb.close()
 
