@@ -47,6 +47,7 @@ class Citation(BaseModel):
     location_label: str
     struct_path: Optional[str] = None
     text_snippet: str
+    partner: bool = Field(default=False, description="Found in a partner store, not in the pipeline's own")
     score: float = 0.0
     distance: float = 0.0
 
@@ -58,6 +59,12 @@ class RAGQueryRequest(BaseModel):
     mode: str = Field(default="fast", description="'fast' or 'thinking'")
     filter_doc_name: Optional[str] = None
     conversation_history: List[Dict[str, str]] = Field(default_factory=list)
+    # Per-question tuning; None keeps the value the pipeline was configured with
+    coarse_k: Optional[int] = Field(default=None, ge=1, description="Candidates compared before the best top_k are kept")
+    semantic_share: Optional[float] = Field(default=None, ge=0, le=1, description="0 = keywords only, 1 = meaning only")
+    temperature: Optional[float] = Field(default=None, ge=0, le=2)
+    top_p: Optional[float] = Field(default=None, gt=0, le=1)
+    max_tokens: Optional[int] = Field(default=None, ge=1, description="Longest answer")
     evaluate: bool = Field(default=False, description="Run RAG Triad evaluation on answer and citations")
 
 

@@ -206,7 +206,9 @@ class DocumentRAGPipeline:
         A file with the same name replaces the version indexed before.
         """
         # Chunk ids derive from doc_id: tie it to the content, so an edited file gets new chunks
-        content = "\n".join([doc.file_name] + [page.text for page in doc.pages])
+        # and to the chunk sizes, so that adding a file again after changing them really cuts it anew
+        sizes = f"{self.chunker.parent_size}/{self.chunker.child_size}/{self.chunker.child_overlap}"
+        content = "\n".join([doc.file_name, sizes] + [page.text for page in doc.pages])
         doc.doc_id = hashlib.md5(content.encode("utf-8")).hexdigest()[:12]
         chunks = self.chunker.chunk_document(doc)
         if chunks:
@@ -328,7 +330,8 @@ class DocumentRAGPipeline:
         query: str,
         citations: List[Citation],
         history: Optional[List[Dict[str, str]]],
-        system_prompt: str
+        system_prompt: str,
+        answer_tokens: Optional[int] = None
     ) -> Tuple[List[Citation], List[Dict[str, str]]]:
         """
         Keep the prompt inside the model's context window: drop the oldest chat turns first,
@@ -338,7 +341,7 @@ class DocumentRAGPipeline:
         window = self.llm_provider.context_tokens
         if not window:
             return citations, history
-        budget = (window - min(ANSWER_TOKENS, window // 4)) * CHARS_PER_TOKEN - len(system_prompt)
+        budget = (window - min(answer_tokens or ANSWER_TOKENS, window // 2 if answer_tokens else window // 4)) * CHARS_PER_TOKEN - len(system_prompt)
         while len(self._build_prompt(query, citations, history)) > budget:
             if history:
                 history.pop(0)
@@ -348,6 +351,12 @@ class DocumentRAGPipeline:
                 break
         return citations, history
 
+    @staticmethod
+    def _llm_options(request: RAGQueryRequest) -> Dict[str, Any]:
+        """Keyword argument for the provider; empty when nothing is tuned, so simple providers need not know it."""
+        options = request.model_dump(include={"temperature", "top_p", "max_tokens"}, exclude_none=True)
+        return {"options": options} if options else {}
+
     def query(self, request: RAGQueryRequest) -> RAGQueryResponse:
         """Execute complete RAG retrieval and generation."""
         start_time = time.time()
@@ -356,7 +365,9 @@ class DocumentRAGPipeline:
         citations = self.retriever.retrieve(
             query=request.query,
             top_k=request.top_k,
-            filter_doc_name=request.filter_doc_name
+            filter_doc_name=request.filter_doc_name,
+            coarse_k=request.coarse_k,
+            semantic_share=request.semantic_share
         )
 
         # 2. Select system prompt according to mode
@@ -367,7 +378,7 @@ class DocumentRAGPipeline:
 
         # 3. Format prompt
         citations, history = self._fit_context(
-            request.query, citations, request.conversation_history, system_prompt
+            request.query, citations, request.conversation_history, system_prompt, request.max_tokens
         )
         prompt = self._build_prompt(
             query=request.query,
@@ -378,7 +389,8 @@ class DocumentRAGPipeline:
         # 4. Call LLM Provider
         answer = self.llm_provider.generate(
             prompt=prompt,
-            system_prompt=system_prompt
+            system_prompt=system_prompt,
+            **self._llm_options(request)
         )
 
         latency = time.time() - start_time
@@ -423,7 +435,9 @@ class DocumentRAGPipeline:
         citations = self.retriever.retrieve(
             query=request.query,
             top_k=request.top_k,
-            filter_doc_name=request.filter_doc_name
+            filter_doc_name=request.filter_doc_name,
+            coarse_k=request.coarse_k,
+            semantic_share=request.semantic_share
         )
 
         system_prompt = (
@@ -431,7 +445,7 @@ class DocumentRAGPipeline:
             else STRICT_RAG_SYSTEM_PROMPT
         )
         citations, history = self._fit_context(
-            request.query, citations, request.conversation_history, system_prompt
+            request.query, citations, request.conversation_history, system_prompt, request.max_tokens
         )
 
         # Yield citations first so UI can render source cards
@@ -443,7 +457,7 @@ class DocumentRAGPipeline:
             conversation_history=history
         )
 
-        for token in self.llm_provider.stream(prompt=prompt, system_prompt=system_prompt):
+        for token in self.llm_provider.stream(prompt=prompt, system_prompt=system_prompt, **self._llm_options(request)):
             yield token
 
 

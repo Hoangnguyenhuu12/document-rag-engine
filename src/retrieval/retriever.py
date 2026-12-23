@@ -136,6 +136,8 @@ class HybridRetriever:
         self.bm25_scorer = OkapiBM25Scorer(k1=bm25_k1, b=bm25_b)
         # (chunk ids, file name per chunk, BM25 index) of the last seen knowledge base
         self._lexical_cache: Optional[Tuple[List[str], List[str], BM25Index]] = None
+        # Retrievers of other stores that are searched together with this one, e.g. a shared library
+        self.partners: List["HybridRetriever"] = []
 
     def _lexical_search(self, query: str, dim: int, filter_doc_name: Optional[str]) -> Dict[str, float]:
         """BM25 scores of all matching chunks in the knowledge base, best first."""
@@ -168,30 +170,54 @@ class HybridRetriever:
         self,
         query: str,
         top_k: Optional[int] = None,
-        filter_doc_name: Optional[str] = None
+        filter_doc_name: Optional[str] = None,
+        coarse_k: Optional[int] = None,
+        semantic_share: Optional[float] = None
     ) -> List[Citation]:
-        """Search by meaning and by keyword, fuse both, and return expanded parent Citations."""
+        """
+        Search by meaning and by keyword, fuse both, and return expanded parent Citations.
+        Partner stores are searched too, unless one document is chosen: a name belongs to one store.
+        """
         k = top_k or self.top_k
-        coarse_limit = max(k * 3, self.coarse_k)
+        coarse_limit = max(k * 3, coarse_k or self.coarse_k)
+        semantic_weight, lexical_weight = self.semantic_weight, self.lexical_weight
+        if semantic_share is not None:
+            both = semantic_weight + lexical_weight
+            semantic_weight, lexical_weight = both * semantic_share, both * (1 - semantic_share)
         dim = self.embedding_provider.dimension
 
         # 1. Independent candidate lists from the whole knowledge base
         query_embedding = self.embedding_provider.embed_query(query)
-        vector_hits = self.vector_store.query_similar(
-            query=query,
-            embedding_provider=self.embedding_provider,
-            top_k=coarse_limit,
-            doc_name_filter=filter_doc_name,
-            query_embedding=query_embedding
-        )
-        lexical_scores = self._lexical_search(query, dim, filter_doc_name)
+        vector_hits: List[Dict[str, Any]] = []
+        lexical_scores: Dict[str, float] = {}
+        stores = [self] if filter_doc_name else [self, *self.partners]
+        owners: Dict[str, HybridRetriever] = {}
+        for store in stores:
+            for cand in store.vector_store.query_similar(
+                query=query,
+                embedding_provider=self.embedding_provider,
+                top_k=coarse_limit,
+                doc_name_filter=filter_doc_name,
+                query_embedding=query_embedding
+            ):
+                # The same file in two stores has the same chunk ids: it counts once
+                if owners.setdefault(cand["chunk_id"], store) is store:
+                    vector_hits.append(cand)
+            for cid, score in store._lexical_search(query, dim, filter_doc_name).items():
+                if owners.setdefault(cid, store) is store:
+                    lexical_scores[cid] = score
+        if len(stores) > 1:
+            vector_hits = sorted(vector_hits, key=lambda c: c["vector_score"], reverse=True)[:coarse_limit]
+            lexical_scores = dict(sorted(lexical_scores.items(), key=lambda hit: hit[1], reverse=True))
         lexical_ids = list(lexical_scores)[:coarse_limit]
 
         # Keyword hits missed by vector search still need their real vector score
         candidates = {cand["chunk_id"]: cand for cand in vector_hits}
         missing = [cid for cid in lexical_ids if cid not in candidates]
-        for cand in self.vector_store.get_scored_chunks(missing, query_embedding, dim):
-            candidates[cand["chunk_id"]] = cand
+        for store in stores:
+            own = [cid for cid in missing if owners[cid] is store]
+            for cand in store.vector_store.get_scored_chunks(own, query_embedding, dim):
+                candidates[cand["chunk_id"]] = cand
 
         if not candidates:
             return []
@@ -209,8 +235,8 @@ class HybridRetriever:
                 1.0 / (RRF_K + ranks[cid]) for ranks in (vector_rank, lexical_rank) if cid in ranks
             ) / best_rrf
             combined_score = (
-                self.semantic_weight * cand["vector_score"] +
-                self.lexical_weight * l_score +
+                semantic_weight * cand["vector_score"] +
+                lexical_weight * l_score +
                 self.rrf_weight * rrf_score
             )
             scored_candidates.append({
@@ -244,6 +270,7 @@ class HybridRetriever:
                     location_label=meta.get("location_label", "Trang 1"),
                     struct_path=meta.get("struct_path"),
                     text_snippet=parent_text,
+                    partner=owners[cand["chunk_id"]] is not self,
                     score=round(cand["combined_score"], 4),
                     distance=round(cand["distance"], 4)
                 )

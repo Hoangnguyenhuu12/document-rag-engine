@@ -22,12 +22,17 @@ class BaseLLMProvider(ABC):
         """Context window the prompt and answer must share; None when it is too large to matter."""
         return None
 
+    # options, all optional: temperature, top_p, max_tokens. What is left out keeps the configured value.
     @abstractmethod
-    def generate(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+    def generate(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> str:
         pass
 
     @abstractmethod
-    def stream(self, prompt: str, system_prompt: Optional[str] = None) -> Generator[str, None, None]:
+    def stream(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> Generator[str, None, None]:
         pass
 
 
@@ -53,11 +58,23 @@ class OllamaLLMProvider(BaseLLMProvider):
     def context_tokens(self) -> Optional[int]:
         return self.num_ctx
 
+    def _options(self, options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        options = options or {}
+        # num_ctx never varies: another value would make Ollama load the model again
+        result = {"temperature": options.get("temperature", self.temperature), "num_ctx": self.num_ctx}
+        if "top_p" in options:
+            result["top_p"] = options["top_p"]
+        if "max_tokens" in options:
+            result["num_predict"] = options["max_tokens"]
+        return result
+
     @property
     def model_name(self) -> str:
         return self._model
 
-    def generate(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+    def generate(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> str:
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -68,14 +85,16 @@ class OllamaLLMProvider(BaseLLMProvider):
             "model": self._model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx}
+            "options": self._options(options)
         }
         with httpx.Client(timeout=self.timeout) as client:
             resp = client.post(url, json=payload)
             resp.raise_for_status()
             return resp.json()["message"]["content"]
 
-    def stream(self, prompt: str, system_prompt: Optional[str] = None) -> Generator[str, None, None]:
+    def stream(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> Generator[str, None, None]:
         import json
         messages = []
         if system_prompt:
@@ -87,7 +106,7 @@ class OllamaLLMProvider(BaseLLMProvider):
             "model": self._model,
             "messages": messages,
             "stream": True,
-            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx}
+            "options": self._options(options)
         }
         with httpx.Client(timeout=self.timeout) as client:
             with client.stream("POST", url, json=payload) as response:
@@ -128,14 +147,22 @@ class GeminiLLMProvider(BaseLLMProvider):
     def model_name(self) -> str:
         return self._model
 
-    def generate(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+    def _options(self, options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        options = options or {}
+        result = {"temperature": options.get("temperature", self.temperature)}
+        if "top_p" in options:
+            result["top_p"] = options["top_p"]
+        if "max_tokens" in options:
+            result["max_output_tokens"] = options["max_tokens"]
+        return result
+
+    def generate(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> str:
         try:
             if self._client is not None:
                 from google.genai import types
-                cfg = types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=self.temperature
-                ) if (system_prompt or self.temperature is not None) else None
+                cfg = types.GenerateContentConfig(system_instruction=system_prompt, **self._options(options))
                 resp = self._client.models.generate_content(
                     model=self._model,
                     contents=prompt,
@@ -147,26 +174,25 @@ class GeminiLLMProvider(BaseLLMProvider):
                 model = genai.GenerativeModel(
                     model_name=self._model,
                     system_instruction=system_prompt,
-                    generation_config={"temperature": self.temperature}
+                    generation_config=self._options(options)
                 )
                 resp = model.generate_content(prompt)
                 return resp.text or ""
         except Exception as exc:
             try:
                 ollama = OllamaLLMProvider(model="deepseek-r1:8b")
-                return ollama.generate(prompt=prompt, system_prompt=system_prompt)
+                return ollama.generate(prompt=prompt, system_prompt=system_prompt, options=options)
             except Exception:
                 pass
             return f"Thông báo: Không thể kết nối với dịch vụ mô hình do vượt giới hạn định ngạch hoặc lỗi kết nối ({str(exc)[:100]}). Vui lòng kiểm tra khóa xác thực hoặc chuyển sang mô hình khác."
 
-    def stream(self, prompt: str, system_prompt: Optional[str] = None) -> Generator[str, None, None]:
+    def stream(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> Generator[str, None, None]:
         try:
             if self._client is not None:
                 from google.genai import types
-                cfg = types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=self.temperature
-                ) if (system_prompt or self.temperature is not None) else None
+                cfg = types.GenerateContentConfig(system_instruction=system_prompt, **self._options(options))
                 for chunk in self._client.models.generate_content_stream(
                     model=self._model,
                     contents=prompt,
@@ -179,7 +205,7 @@ class GeminiLLMProvider(BaseLLMProvider):
                 model = genai.GenerativeModel(
                     model_name=self._model,
                     system_instruction=system_prompt,
-                    generation_config={"temperature": self.temperature}
+                    generation_config=self._options(options)
                 )
                 resp = model.generate_content(prompt, stream=True)
                 for chunk in resp:
@@ -188,7 +214,7 @@ class GeminiLLMProvider(BaseLLMProvider):
         except Exception as exc:
             try:
                 ollama = OllamaLLMProvider(model="deepseek-r1:8b")
-                for chunk in ollama.stream(prompt=prompt, system_prompt=system_prompt):
+                for chunk in ollama.stream(prompt=prompt, system_prompt=system_prompt, options=options):
                     yield chunk
                 return
             except Exception:
@@ -223,7 +249,9 @@ class OpenAILLMProvider(BaseLLMProvider):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    def generate(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+    def generate(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> str:
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -234,6 +262,7 @@ class OpenAILLMProvider(BaseLLMProvider):
             "model": self._model,
             "messages": messages,
             "temperature": self.temperature,
+            **(options or {}),
             "stream": False
         }
         with httpx.Client(timeout=self.timeout) as client:
@@ -241,7 +270,9 @@ class OpenAILLMProvider(BaseLLMProvider):
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"]["content"]
 
-    def stream(self, prompt: str, system_prompt: Optional[str] = None) -> Generator[str, None, None]:
+    def stream(
+        self, prompt: str, system_prompt: Optional[str] = None, options: Optional[Dict[str, Any]] = None
+    ) -> Generator[str, None, None]:
         import json
         messages = []
         if system_prompt:
@@ -253,6 +284,7 @@ class OpenAILLMProvider(BaseLLMProvider):
             "model": self._model,
             "messages": messages,
             "temperature": self.temperature,
+            **(options or {}),
             "stream": True
         }
         with httpx.Client(timeout=self.timeout) as client:

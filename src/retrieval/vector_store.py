@@ -85,6 +85,20 @@ class VectorStoreManager:
         self.get_collection(embedding_dim).delete(where={"file_name": file_name})
         return True
 
+    def copy_document(self, file_name: str, embedding_dim: int, target: "VectorStoreManager", batch_size: int = 500) -> int:
+        """Copy a document into another store with its vectors, so nothing has to be embedded again."""
+        found = self.get_collection(embedding_dim).get(
+            where={"file_name": file_name}, include=["documents", "metadatas", "embeddings"]
+        )
+        collection = target.get_collection(embedding_dim)
+        for i in range(0, len(found["ids"]), batch_size):
+            part = slice(i, i + batch_size)
+            collection.upsert(
+                ids=found["ids"][part], documents=found["documents"][part],
+                metadatas=found["metadatas"][part], embeddings=found["embeddings"][part]
+            )
+        return len(found["ids"])
+
     def clear_all_documents(self, embedding_dim: int) -> bool:
         """Clear the entire knowledge base collection."""
         coll_name = f"{self.collection_name}_{embedding_dim}"
